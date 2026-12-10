@@ -15,12 +15,10 @@ def get_gemini_client():
             "Please configure secrets.toml."
         )
 
-    client = genai.Client(api_key=api_key)
-
-    return client
+    return genai.Client(api_key=api_key)
 
 
-def generate_ai_response(prompt):
+def generate_ai_response(prompt, json_mode=False):
 
     client = get_gemini_client()
 
@@ -30,9 +28,17 @@ def generate_ai_response(prompt):
 
         try:
 
+            config = None
+
+            if json_mode:
+                config = {
+                    "response_mime_type": "application/json"
+                }
+
             response = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=prompt
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+                config=config
             )
 
             if not response.text:
@@ -63,10 +69,7 @@ def generate_ai_response(prompt):
 
             if is_temporary and attempt < max_retries - 1:
 
-                wait_time = 2 ** (attempt + 1)
-
-                time.sleep(wait_time)
-
+                time.sleep(2 ** (attempt + 1))
                 continue
 
             raise RuntimeError(
@@ -74,26 +77,112 @@ def generate_ai_response(prompt):
             )
 
 
-def generate_ai_json(prompt):
+def extract_json(response_text):
 
-    response_text = generate_ai_response(prompt)
+    response_text = response_text.strip()
 
-    # Remove Markdown JSON code fences
-
+    # Remove Markdown code fences
     response_text = re.sub(
         r"^```(?:json)?\s*|\s*```$",
         "",
-        response_text.strip(),
+        response_text,
         flags=re.IGNORECASE
+    ).strip()
+
+    # First, try parsing the complete response
+    try:
+        return json.loads(response_text)
+
+    except json.JSONDecodeError:
+        pass
+
+    # Find the first JSON array or object
+    start = None
+
+    for index, character in enumerate(response_text):
+
+        if character in "[{":
+            start = index
+            break
+
+    if start is None:
+        raise ValueError("No JSON array or object found in Gemini response.")
+
+    # Extract balanced JSON while respecting quoted strings
+    stack = []
+    inside_string = False
+    escaped = False
+
+    for index in range(start, len(response_text)):
+
+        character = response_text[index]
+
+        if inside_string:
+
+            if escaped:
+                escaped = False
+
+            elif character == "\\":
+                escaped = True
+
+            elif character == '"':
+                inside_string = False
+
+            continue
+
+        if character == '"':
+            inside_string = True
+
+        elif character in "[{":
+            stack.append(character)
+
+        elif character in "]}":
+
+            if not stack:
+                break
+
+            opening = stack.pop()
+
+            if (
+                (opening == "[" and character != "]")
+                or (opening == "{" and character != "}")
+            ):
+                raise ValueError("Malformed JSON structure.")
+
+            if not stack:
+
+                json_text = response_text[start:index + 1]
+
+                return json.loads(json_text)
+
+    raise ValueError("Gemini returned incomplete JSON.")
+
+
+def generate_ai_json(prompt):
+
+    response_text = generate_ai_response(
+        prompt,
+        json_mode=True
     )
 
     try:
 
-        return json.loads(response_text)
+        return extract_json(response_text)
 
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as error:
 
-        raise ValueError(
-            "Gemini did not return valid JSON. "
-            "Please try generating again."
-        )
+    start = max(0, error.pos - 150)
+    end = min(len(response_text), error.pos + 150)
+
+    error_context = response_text[start:end]
+
+    raise ValueError(
+        f"Gemini JSON parsing failed: {error}\n"
+        f"Problematic response section:\n{error_context}"
+    )
+
+except ValueError as error:
+    
+    raise ValueError(
+        f"Gemini JSON parsing failed: {error}"
+    )
